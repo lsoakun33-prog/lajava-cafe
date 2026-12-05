@@ -74,6 +74,9 @@ function createPgPool(connectionString) {
       parsed.searchParams.delete('uselibpqcompat');
     }
     cleanUrl = parsed.toString();
+    console.log(
+      `[DB][PostgreSQL] Target: user="${decodeURIComponent(parsed.username)}" host="${parsed.hostname}" port="${parsed.port || 5432}" db="${parsed.pathname.replace(/^\//, '')}" ssl=${useSsl}`
+    );
   } catch (_) {
     useSsl = !/localhost|127\.0\.0\.1|sslmode=disable/i.test(connectionString);
   }
@@ -228,8 +231,8 @@ async function transaction(fn) {
 }
 
 async function initPostgresSchema() {
-  await pgPool.query(`
-    CREATE TABLE IF NOT EXISTS users (
+  const tableStatements = [
+    `CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       username TEXT UNIQUE NOT NULL,
       password TEXT NOT NULL,
@@ -237,17 +240,15 @@ async function initPostgresSchema() {
       role TEXT NOT NULL DEFAULT 'admin',
       token_version INTEGER NOT NULL DEFAULT 1,
       created_at TIMESTAMPTZ DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS categories (
+    )`,
+    `CREATE TABLE IF NOT EXISTS categories (
       id TEXT PRIMARY KEY,
       name TEXT UNIQUE NOT NULL,
       slug TEXT UNIQUE NOT NULL,
       sort_order INTEGER DEFAULT 0,
       created_at TIMESTAMPTZ DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS menu_items (
+    )`,
+    `CREATE TABLE IF NOT EXISTS menu_items (
       id TEXT PRIMARY KEY,
       category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
@@ -259,18 +260,16 @@ async function initPostgresSchema() {
       stock INTEGER DEFAULT NULL,
       created_at TIMESTAMPTZ DEFAULT NOW(),
       updated_at TIMESTAMPTZ DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS tables (
+    )`,
+    `CREATE TABLE IF NOT EXISTS tables (
       id TEXT PRIMARY KEY,
       table_number TEXT UNIQUE NOT NULL,
       capacity INTEGER DEFAULT 4,
       status TEXT DEFAULT 'AVAILABLE',
       qr_token TEXT UNIQUE NOT NULL,
       created_at TIMESTAMPTZ DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS orders (
+    )`,
+    `CREATE TABLE IF NOT EXISTS orders (
       id TEXT PRIMARY KEY,
       order_number TEXT UNIQUE NOT NULL,
       table_number TEXT NOT NULL,
@@ -289,9 +288,8 @@ async function initPostgresSchema() {
       user_agent TEXT,
       created_at TIMESTAMPTZ DEFAULT NOW(),
       updated_at TIMESTAMPTZ DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS order_items (
+    )`,
+    `CREATE TABLE IF NOT EXISTS order_items (
       id TEXT PRIMARY KEY,
       order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
       menu_item_id TEXT NOT NULL,
@@ -299,9 +297,8 @@ async function initPostgresSchema() {
       item_price NUMERIC NOT NULL DEFAULT 0,
       quantity INTEGER NOT NULL DEFAULT 1,
       notes TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS waiter_calls (
+    )`,
+    `CREATE TABLE IF NOT EXISTS waiter_calls (
       id TEXT PRIMARY KEY,
       table_number TEXT NOT NULL,
       call_type TEXT NOT NULL,
@@ -309,8 +306,12 @@ async function initPostgresSchema() {
       status TEXT DEFAULT 'PENDING',
       created_at TIMESTAMPTZ DEFAULT NOW(),
       resolved_at TIMESTAMPTZ
-    );
-  `);
+    )`,
+  ];
+
+  for (const ddl of tableStatements) {
+    await pgPool.query(ddl);
+  }
 
   // Safe migrations for existing Supabase/PostgreSQL databases
   const migrations = [
@@ -525,7 +526,21 @@ async function init() {
     initPromise = (async () => {
       if (isPostgres) {
         console.log('[DB] Connecting to PostgreSQL (persistent cloud database)...');
-        await pgPool.query('SELECT 1');
+        try {
+          await pgPool.query('SELECT 1');
+        } catch (err) {
+          if (err && (err.code === 'XX000' || /tenant\/user.*not found/i.test(err.message || ''))) {
+            console.error('====================================================================');
+            console.error('❌ [SUPABASE POOLER ERROR] Tenant/User tidak ditemukan oleh Supabase.');
+            console.error('   Penyebab paling umum:');
+            console.error('   1. Project Supabase sedang PAUSED (auto-pause 7 hari idle) -> klik Restore di Supabase Dashboard.');
+            console.error('   2. Host/Region Pooler di DATABASE_URL salah (mis. aws-0 vs aws-1 atau region berbeda).');
+            console.error('   3. Project ID di DATABASE_URL adalah project lama/berbeda.');
+            console.error('   Solusi: Copy ulang URI "Session Pooler" terbaru dari Supabase -> Connect -> paste ke Render Environment.');
+            console.error('====================================================================');
+          }
+          throw err;
+        }
         await initPostgresSchema();
         await seedInitialData();
         console.log('[DB] PostgreSQL ready (persistent mode).');
