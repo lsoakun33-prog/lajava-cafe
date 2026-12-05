@@ -18,6 +18,7 @@ import { formatTimeAgo } from '../utils/format';
 export default function AdminView({ onSwitchToCustomer }) {
   const [user, setUser] = useState(() => api.getStoredUser());
   const [token, setToken] = useState(() => localStorage.getItem('noir_admin_token'));
+  const [storageInfo, setStorageInfo] = useState(null);
 
   // Login form state
   const [usernameInput, setUsernameInput] = useState('');
@@ -62,8 +63,10 @@ export default function AdminView({ onSwitchToCustomer }) {
     if (token) {
       api.getMe()
         .then((res) => {
-          if (res.success && res.data) {
-            setUser(res.data);
+          const authUser = res.user || res.data;
+          if (res.success && authUser) {
+            setUser(authUser);
+            if (res.storage) setStorageInfo(res.storage);
             joinAdminRoom(token);
             loadAllAdminData();
           }
@@ -74,7 +77,7 @@ export default function AdminView({ onSwitchToCustomer }) {
           setUser(null);
           localStorage.removeItem('noir_admin_token');
           localStorage.removeItem('noir_admin_user');
-          setLoginError('Sesi Anda telah kedaluwarsa. Silakan masuk kembali.');
+          setLoginError(err.message || 'Sesi Anda telah kedaluwarsa. Silakan masuk kembali.');
         });
     }
   }, [token]);
@@ -100,6 +103,29 @@ export default function AdminView({ onSwitchToCustomer }) {
       localStorage.removeItem('noir_admin_token');
       localStorage.removeItem('noir_admin_user');
       setLoginError(data?.message || 'Sesi admin tidak valid. Silakan login kembali.');
+    };
+
+    const handlePasswordChanged = (data) => {
+      // Ignore if this exact socket initiated the password change (it receives a fresh token via HTTP)
+      if (data?.initiatorSocketId && data.initiatorSocketId === socket.id) {
+        return;
+      }
+
+      // Also check if our current JWT already matches the new tokenVersion
+      const activeToken = localStorage.getItem('noir_admin_token');
+      if (activeToken && data?.tokenVersion) {
+        try {
+          const payload = JSON.parse(atob(activeToken.split('.')[1]));
+          if (Number(payload.tokenVersion) === Number(data.tokenVersion)) {
+            return;
+          }
+        } catch (_) {}
+      }
+
+      api.logout();
+      setToken(null);
+      setUser(null);
+      setLoginError('Password admin telah diubah di perangkat lain. Silakan masuk kembali dengan password baru.');
     };
 
     const handleNewOrder = (newOrder) => {
@@ -149,6 +175,7 @@ export default function AdminView({ onSwitchToCustomer }) {
     socket.on('connect', handleConnect);
     socket.on('disconnect', handleDisconnect);
     socket.on('admin:auth_failed', handleAuthFailed);
+    socket.on('admin:password_changed', handlePasswordChanged);
     socket.on('order:new', handleNewOrder);
     socket.on('order:status_updated', handleStatusUpdated);
     socket.on('order:payment_updated', handlePaymentUpdated);
@@ -160,6 +187,7 @@ export default function AdminView({ onSwitchToCustomer }) {
       socket.off('connect', handleConnect);
       socket.off('disconnect', handleDisconnect);
       socket.off('admin:auth_failed', handleAuthFailed);
+      socket.off('admin:password_changed', handlePasswordChanged);
       socket.off('order:new', handleNewOrder);
       socket.off('order:status_updated', handleStatusUpdated);
       socket.off('order:payment_updated', handlePaymentUpdated);
@@ -219,6 +247,7 @@ export default function AdminView({ onSwitchToCustomer }) {
       if (res.success) {
         setUser(res.user);
         setToken(res.token);
+        if (res.storage) setStorageInfo(res.storage);
       }
     } catch (err) {
       setLoginError(err.message || 'Login gagal. Periksa username dan password.');
@@ -573,6 +602,15 @@ export default function AdminView({ onSwitchToCustomer }) {
       <ChangePasswordModal
         isOpen={isChangePasswordModalOpen}
         onClose={() => setIsChangePasswordModalOpen(false)}
+        storageInfo={storageInfo}
+        onPasswordChanged={(newToken, updatedUser, storage) => {
+          if (newToken) {
+            setToken(newToken);
+            joinAdminRoom(newToken);
+          }
+          if (updatedUser) setUser(updatedUser);
+          if (storage) setStorageInfo(storage);
+        }}
       />
     </div>
   );

@@ -1,5 +1,7 @@
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const db = require('./db');
+
 let io = null;
 
 function initSocket(serverInstance) {
@@ -25,8 +27,8 @@ function initSocket(serverInstance) {
       if (deviceId) socket.join(`device:${deviceId}`);
     });
 
-    // SECURE ADMIN ROOM: Verified by JWT
-    socket.on('join:admin', (token) => {
+    // SECURE ADMIN ROOM: Verified by JWT + live DB token_version
+    socket.on('join:admin', async (token) => {
       const JWT_SECRET = process.env.JWT_SECRET || 'fb_secret_key_pro_2026_noir_minimalist';
       if (!token) {
         socket.emit('admin:auth_failed', { message: 'Token admin wajib disertakan untuk masuk room admin' });
@@ -34,21 +36,47 @@ function initSocket(serverInstance) {
       }
       try {
         const decoded = jwt.verify(token, JWT_SECRET);
-        if (decoded && (decoded.role === 'admin' || decoded.role === 'superadmin')) {
-          socket.join('admin:room');
-          socket.emit('admin:auth_success', { user: decoded });
-        } else {
+        if (!decoded || (decoded.role !== 'admin' && decoded.role !== 'superadmin')) {
           socket.emit('admin:auth_failed', { message: 'Akses ditolak: role tidak memiliki izin' });
+          return;
         }
+
+        const user = await db.get('SELECT id, username, name, role, token_version FROM users WHERE id = ?', [
+          decoded.id,
+        ]);
+        if (!user) {
+          socket.emit('admin:auth_failed', { message: 'Akun admin tidak ditemukan. Silakan login kembali.' });
+          return;
+        }
+
+        const currentVersion = Number(user.token_version || 1);
+        const tokenVersion = Number(decoded.tokenVersion || 1);
+        if (tokenVersion !== currentVersion) {
+          socket.leave('admin:room');
+          socket.emit('admin:auth_failed', {
+            message: 'Password admin telah diubah di perangkat lain. Silakan login kembali dengan password baru.',
+          });
+          return;
+        }
+
+        socket.join('admin:room');
+        socket.emit('admin:auth_success', {
+          user: {
+            id: user.id,
+            username: user.username,
+            name: user.name,
+            role: user.role,
+            tokenVersion: currentVersion,
+          },
+        });
       } catch (err) {
         socket.emit('admin:auth_failed', { message: 'Token admin tidak valid atau telah kadaluarsa' });
       }
     });
 
     // Customer calls waiter
-    socket.on('call:waiter', (data) => {
+    socket.on('call:waiter', async (data) => {
       try {
-        const db = require('./db');
         if (!data || !data.tableNumber) return;
 
         const id = `call_${crypto.randomUUID().slice(0, 8)}`;
@@ -62,10 +90,11 @@ function initSocket(serverInstance) {
           created_at: nowIso,
         };
 
-        db.prepare(`
-          INSERT INTO waiter_calls (id, table_number, call_type, note, status, created_at)
-          VALUES (?, ?, ?, ?, 'PENDING', ?)
-        `).run(id, callData.table_number, callData.call_type, callData.note, nowIso);
+        await db.run(
+          `INSERT INTO waiter_calls (id, table_number, call_type, note, status, created_at)
+           VALUES (?, ?, ?, ?, 'PENDING', ?)`,
+          [id, callData.table_number, callData.call_type, callData.note, nowIso]
+        );
 
         io.to('admin:room').emit('waiter:called', callData);
         socket.emit('call:waiter_success', callData);

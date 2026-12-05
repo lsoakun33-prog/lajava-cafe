@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { X, KeyRound, ShieldCheck, AlertCircle, Eye, EyeOff } from 'lucide-react';
+import { X, KeyRound, ShieldCheck, AlertCircle, AlertTriangle, Eye, EyeOff } from 'lucide-react';
 import { api } from '../../api';
+import { socket } from '../../socket';
 
-export default function ChangePasswordModal({ isOpen, onClose }) {
+export default function ChangePasswordModal({ isOpen, onClose, storageInfo = null, onPasswordChanged }) {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -13,6 +14,11 @@ export default function ChangePasswordModal({ isOpen, onClose }) {
   const [isLoading, setIsLoading] = useState(false);
 
   if (!isOpen) return null;
+
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+  const showEphemeralWarning = !isLocalHost && storageInfo && storageInfo.persistent === false;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -31,7 +37,10 @@ export default function ChangePasswordModal({ isOpen, onClose }) {
 
     setIsLoading(true);
     try {
-      const res = await api.changePassword(currentPassword, newPassword);
+      const res = await api.changePassword(currentPassword, newPassword, socket.id || null);
+      if (onPasswordChanged) {
+        onPasswordChanged(res.token, res.user, res.storage);
+      }
       setSuccess(res.message || 'Password admin berhasil diubah!');
       setCurrentPassword('');
       setNewPassword('');
@@ -75,6 +84,16 @@ export default function ChangePasswordModal({ isOpen, onClose }) {
           </button>
         </div>
 
+        {/* Ephemeral DB Warning in Production */}
+        {showEphemeralWarning && (
+          <div className="p-3 bg-amber-950/60 border border-amber-700/70 rounded-xl text-[11px] text-amber-200 flex items-start gap-2 leading-relaxed">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+            <span>
+              Server backend saat ini berjalan di mode <b>SQLite sementara</b>. Agar password tersimpan permanen dan tidak reset saat server Render tidur/restart, pasang <code className="text-amber-100">DATABASE_URL</code> PostgreSQL (Supabase) di Environment Variables Render.
+            </span>
+          </div>
+        )}
+
         {/* Alerts */}
         {error && (
           <div className="p-3 bg-red-950/60 border border-red-800 rounded-xl text-xs text-red-200 flex items-center gap-2">
@@ -99,7 +118,7 @@ export default function ChangePasswordModal({ isOpen, onClose }) {
                 type={showCurrent ? 'text' : 'password'}
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Masukkan password saat ini (default: admin123)"
+                placeholder="Masukkan password saat ini"
                 required
                 className="w-full px-3.5 py-2.5 bg-zinc-900 border border-zinc-800 rounded-xl text-white placeholder-zinc-500 focus:outline-none focus:border-white transition-colors"
               />

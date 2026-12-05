@@ -52,11 +52,18 @@ export const api = {
     return request('/auth/me');
   },
 
-  async changePassword(currentPassword, newPassword) {
-    return request('/auth/change-password', {
+  async changePassword(currentPassword, newPassword, socketId = null) {
+    const res = await request('/auth/change-password', {
       method: 'PATCH',
-      body: JSON.stringify({ currentPassword, newPassword }),
+      body: JSON.stringify({ currentPassword, newPassword, socketId }),
     });
+    if (res.token) {
+      localStorage.setItem('noir_admin_token', res.token);
+    }
+    if (res.user) {
+      localStorage.setItem('noir_admin_user', JSON.stringify(res.user));
+    }
+    return res;
   },
 
   logout() {
@@ -206,7 +213,7 @@ export const api = {
 
   async downloadOrdersCsv() {
     const token = localStorage.getItem('noir_admin_token');
-    const res = await fetch('/api/orders/export/csv', {
+    const res = await fetch(`${API_BASE}/orders/export/csv`, {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },

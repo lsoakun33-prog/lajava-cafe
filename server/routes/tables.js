@@ -5,9 +5,27 @@ const crypto = require('crypto');
 const db = require('../db');
 const { authenticateAdmin } = require('./auth');
 
+function normalizeTimestamp(ts) {
+  if (!ts) return ts;
+  if (ts instanceof Date) return ts.toISOString();
+  if (typeof ts !== 'string') return String(ts);
+  if (ts.includes('Z') || ts.includes('+') || ts.includes('T')) return ts;
+  return ts + ' UTC';
+}
+
+function resolveClientBaseUrl(req) {
+  const host = req.get('host');
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const currentOrigin = `${proto}://${host}`;
+  return process.env.CLIENT_URL && !process.env.CLIENT_URL.includes('localhost')
+    ? process.env.CLIENT_URL.replace(/\/+$/, '')
+    : host && !host.includes('localhost')
+    ? currentOrigin
+    : (process.env.CLIENT_URL || currentOrigin).replace(/\/+$/, '');
+}
+
 // Helper to generate QR Data URL with anti-spoofing token
 async function generateTableQRCode(tableNumber, qrToken, clientBaseUrl) {
-  // Encodes customer direct order URL with secure token: e.g. http://localhost:5173/?table=Meja%2001&token=qr_xxx
   const targetUrl = `${clientBaseUrl}/?table=${encodeURIComponent(tableNumber)}&token=${encodeURIComponent(qrToken || '')}`;
   const qrDataUrl = await QRCode.toDataURL(targetUrl, {
     width: 400,
@@ -23,22 +41,13 @@ async function generateTableQRCode(tableNumber, qrToken, clientBaseUrl) {
 // GET /api/tables - Public or Admin list of tables
 router.get('/', async (req, res) => {
   try {
-    // Automatically adapt to the live domain / host if deployed
-    const host = req.get('host');
-    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
-    const currentOrigin = `${proto}://${host}`;
-    const clientBaseUrl =
-      process.env.CLIENT_URL && !process.env.CLIENT_URL.includes('localhost')
-        ? process.env.CLIENT_URL
-        : host && !host.includes('localhost')
-        ? currentOrigin
-        : process.env.CLIENT_URL || currentOrigin;
-    const tables = db.prepare(`
+    const clientBaseUrl = resolveClientBaseUrl(req);
+    const tables = await db.all(`
       SELECT t.*, 
         (SELECT COUNT(*) FROM orders o WHERE o.table_number = t.table_number AND o.status NOT IN ('COMPLETED', 'CANCELLED')) as active_orders
       FROM tables t
       ORDER BY t.table_number ASC
-    `).all();
+    `);
 
     // Attach QR code data to each table
     const tablesWithQR = await Promise.all(
@@ -59,14 +68,14 @@ router.get('/', async (req, res) => {
 });
 
 // GET /api/tables/validate - Validate QR Table & Token
-router.get('/validate', (req, res) => {
+router.get('/validate', async (req, res) => {
   try {
     const { table, token } = req.query;
     if (!table) {
       return res.status(400).json({ success: false, message: 'Parameter table wajib diisi' });
     }
 
-    const tableRow = db.prepare('SELECT * FROM tables WHERE table_number = ?').get(table);
+    const tableRow = await db.get('SELECT * FROM tables WHERE table_number = ?', [table]);
     if (!tableRow) {
       return res.json({ success: true, valid: false, message: 'Meja tidak ditemukan di sistem' });
     }
@@ -92,7 +101,7 @@ router.get('/validate', (req, res) => {
 });
 
 // POST /api/tables/calls - Customer calls waiter
-router.post('/calls', (req, res) => {
+router.post('/calls', async (req, res) => {
   try {
     const { tableNumber, callType = 'BANTUAN', note = '' } = req.body;
     if (!tableNumber) {
@@ -101,10 +110,11 @@ router.post('/calls', (req, res) => {
 
     const id = `call_${crypto.randomUUID().slice(0, 8)}`;
     const nowIso = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO waiter_calls (id, table_number, call_type, note, status, created_at)
-      VALUES (?, ?, ?, ?, 'PENDING', ?)
-    `).run(id, tableNumber, callType, note, nowIso);
+    await db.run(
+      `INSERT INTO waiter_calls (id, table_number, call_type, note, status, created_at)
+       VALUES (?, ?, ?, ?, 'PENDING', ?)`,
+      [id, tableNumber, callType, note, nowIso]
+    );
 
     const callData = {
       id,
@@ -127,21 +137,17 @@ router.post('/calls', (req, res) => {
 });
 
 // GET /api/tables/calls - Admin retrieves active waiter calls in FIFO order (oldest first)
-router.get('/calls', authenticateAdmin, (req, res) => {
+router.get('/calls', authenticateAdmin, async (req, res) => {
   try {
-    const calls = db.prepare(`
+    const calls = await db.all(`
       SELECT * FROM waiter_calls 
       WHERE status = 'PENDING' 
       ORDER BY created_at ASC
-    `).all();
+    `);
 
     const normalized = calls.map((c) => ({
       ...c,
-      created_at: c.created_at
-        ? c.created_at.includes('Z') || c.created_at.includes('T')
-          ? c.created_at
-          : c.created_at + ' UTC'
-        : c.created_at,
+      created_at: normalizeTimestamp(c.created_at),
     }));
 
     return res.json({ success: true, data: normalized });
@@ -151,13 +157,13 @@ router.get('/calls', authenticateAdmin, (req, res) => {
 });
 
 // PATCH /api/tables/calls/resolve-all - Admin marks all pending waiter calls as resolved
-router.patch('/calls/resolve-all', authenticateAdmin, (req, res) => {
+router.patch('/calls/resolve-all', authenticateAdmin, async (req, res) => {
   try {
-    db.prepare(`
+    await db.run(`
       UPDATE waiter_calls 
       SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP 
       WHERE status = 'PENDING'
-    `).run();
+    `);
 
     try {
       const { getIO } = require('../socket');
@@ -171,14 +177,15 @@ router.patch('/calls/resolve-all', authenticateAdmin, (req, res) => {
 });
 
 // PATCH /api/tables/calls/:id/resolve - Admin marks waiter call as resolved
-router.patch('/calls/:id/resolve', authenticateAdmin, (req, res) => {
+router.patch('/calls/:id/resolve', authenticateAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    db.prepare(`
-      UPDATE waiter_calls 
-      SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP 
-      WHERE id = ?
-    `).run(id);
+    await db.run(
+      `UPDATE waiter_calls 
+       SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP 
+       WHERE id = ?`,
+      [id]
+    );
 
     try {
       const { getIO } = require('../socket');
@@ -199,7 +206,7 @@ router.post('/', authenticateAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Nomor meja wajib diisi' });
     }
 
-    const existing = db.prepare('SELECT * FROM tables WHERE table_number = ?').get(table_number);
+    const existing = await db.get('SELECT * FROM tables WHERE table_number = ?', [table_number]);
     if (existing) {
       return res.status(400).json({ success: false, message: 'Nomor meja sudah terdaftar' });
     }
@@ -207,15 +214,15 @@ router.post('/', authenticateAdmin, async (req, res) => {
     const id = `tbl_${crypto.randomUUID().slice(0, 8)}`;
     const qrToken = `qr_${crypto.randomUUID().slice(0, 12)}`;
 
-    db.prepare('INSERT INTO tables (id, table_number, capacity, qr_token) VALUES (?, ?, ?, ?)').run(
+    await db.run('INSERT INTO tables (id, table_number, capacity, qr_token) VALUES (?, ?, ?, ?)', [
       id,
       table_number,
       capacity ? Number(capacity) : 4,
-      qrToken
-    );
+      qrToken,
+    ]);
 
-    const clientBaseUrl = process.env.CLIENT_URL || `http://${req.hostname}:5173`;
-    const { targetUrl, qrDataUrl } = await generateTableQRCode(table_number, clientBaseUrl);
+    const clientBaseUrl = resolveClientBaseUrl(req);
+    const { targetUrl, qrDataUrl } = await generateTableQRCode(table_number, qrToken, clientBaseUrl);
 
     return res.status(201).json({
       success: true,
@@ -225,6 +232,7 @@ router.post('/', authenticateAdmin, async (req, res) => {
         table_number,
         capacity: capacity ? Number(capacity) : 4,
         status: 'AVAILABLE',
+        qr_token: qrToken,
         orderUrl: targetUrl,
         qrCodeImage: qrDataUrl,
       },
@@ -235,10 +243,10 @@ router.post('/', authenticateAdmin, async (req, res) => {
 });
 
 // DELETE /api/tables/:id (Admin)
-router.delete('/:id', authenticateAdmin, (req, res) => {
+router.delete('/:id', authenticateAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    db.prepare('DELETE FROM tables WHERE id = ?').run(id);
+    await db.run('DELETE FROM tables WHERE id = ?', [id]);
     return res.json({ success: true, message: 'Meja berhasil dihapus' });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });

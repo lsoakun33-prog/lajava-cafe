@@ -6,15 +6,15 @@ const { authenticateAdmin } = require('./auth');
 const { getIO } = require('../socket');
 
 // GET /api/menu/categories
-router.get('/categories', (req, res) => {
+router.get('/categories', async (req, res) => {
   try {
-    const categories = db.prepare(`
+    const categories = await db.all(`
       SELECT c.*, COUNT(m.id) as item_count 
       FROM categories c
       LEFT JOIN menu_items m ON c.id = m.category_id
       GROUP BY c.id
       ORDER BY c.sort_order ASC
-    `).all();
+    `);
 
     return res.json({ success: true, data: categories });
   } catch (err) {
@@ -23,7 +23,7 @@ router.get('/categories', (req, res) => {
 });
 
 // POST /api/menu/categories (Admin)
-router.post('/categories', authenticateAdmin, (req, res) => {
+router.post('/categories', authenticateAdmin, async (req, res) => {
   try {
     const { name, sort_order } = req.body;
     if (!name) return res.status(400).json({ success: false, message: 'Nama kategori wajib diisi' });
@@ -31,12 +31,12 @@ router.post('/categories', authenticateAdmin, (req, res) => {
     const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
     const id = `cat_${crypto.randomUUID().slice(0, 8)}`;
 
-    db.prepare('INSERT INTO categories (id, name, slug, sort_order) VALUES (?, ?, ?, ?)').run(
+    await db.run('INSERT INTO categories (id, name, slug, sort_order) VALUES (?, ?, ?, ?)', [
       id,
       name,
       slug,
-      sort_order || 0
-    );
+      sort_order || 0,
+    ]);
 
     return res.status(201).json({ success: true, message: 'Kategori berhasil ditambahkan', data: { id, name, slug } });
   } catch (err) {
@@ -45,7 +45,7 @@ router.post('/categories', authenticateAdmin, (req, res) => {
 });
 
 // GET /api/menu/items
-router.get('/items', (req, res) => {
+router.get('/items', async (req, res) => {
   try {
     const { category, search, availableOnly } = req.query;
     let query = `
@@ -66,13 +66,13 @@ router.get('/items', (req, res) => {
     }
 
     if (search) {
-      query += ` AND (m.name LIKE ? OR m.description LIKE ?)`;
+      query += ` AND (LOWER(m.name) LIKE LOWER(?) OR LOWER(m.description) LIKE LOWER(?))`;
       params.push(`%${search}%`, `%${search}%`);
     }
 
     query += ` ORDER BY c.sort_order ASC, m.name ASC`;
 
-    const items = db.prepare(query).all(...params);
+    const items = await db.all(query, params);
     return res.json({ success: true, data: items });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -80,7 +80,7 @@ router.get('/items', (req, res) => {
 });
 
 // POST /api/menu/items (Admin)
-router.post('/items', authenticateAdmin, (req, res) => {
+router.post('/items', authenticateAdmin, async (req, res) => {
   try {
     const { category_id, name, description, price, image, prep_time, stock } = req.body;
     if (!category_id || !name || price === undefined) {
@@ -92,17 +92,19 @@ router.post('/items', authenticateAdmin, (req, res) => {
     const parsedStock = stock !== undefined && stock !== null && stock !== '' ? Math.max(0, parseInt(stock, 10)) : null;
     const initialAvailable = parsedStock === 0 ? 0 : 1;
 
-    db.prepare(`
-      INSERT INTO menu_items (id, category_id, name, description, price, image, is_available, prep_time, stock)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, category_id, name, description || '', Number(price), finalImage, initialAvailable, Number(prep_time) || 15, parsedStock);
+    await db.run(
+      `INSERT INTO menu_items (id, category_id, name, description, price, image, is_available, prep_time, stock)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, category_id, name, description || '', Number(price), finalImage, initialAvailable, Number(prep_time) || 15, parsedStock]
+    );
 
-    const newItem = db.prepare(`
-      SELECT m.*, c.name as category_name 
-      FROM menu_items m 
-      JOIN categories c ON m.category_id = c.id 
-      WHERE m.id = ?
-    `).get(id);
+    const newItem = await db.get(
+      `SELECT m.*, c.name as category_name 
+       FROM menu_items m 
+       JOIN categories c ON m.category_id = c.id 
+       WHERE m.id = ?`,
+      [id]
+    );
 
     // Real-time broadcast
     try {
@@ -116,12 +118,12 @@ router.post('/items', authenticateAdmin, (req, res) => {
 });
 
 // PUT /api/menu/items/:id (Admin)
-router.put('/items/:id', authenticateAdmin, (req, res) => {
+router.put('/items/:id', authenticateAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { category_id, name, description, price, image, is_available, prep_time, stock } = req.body;
 
-    const existing = db.prepare('SELECT * FROM menu_items WHERE id = ?').get(id);
+    const existing = await db.get('SELECT * FROM menu_items WHERE id = ?', [id]);
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Menu tidak ditemukan' });
     }
@@ -136,36 +138,38 @@ router.put('/items/:id', authenticateAdmin, (req, res) => {
       finalAvailable = 0; // Auto sold-out if stock hits 0
     }
 
-    db.prepare(`
-      UPDATE menu_items 
-      SET category_id = COALESCE(?, category_id),
-          name = COALESCE(?, name),
-          description = COALESCE(?, description),
-          price = COALESCE(?, price),
-          image = COALESCE(?, image),
-          is_available = ?,
-          prep_time = COALESCE(?, prep_time),
-          stock = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      category_id,
-      name,
-      description,
-      price !== undefined ? Number(price) : null,
-      image,
-      finalAvailable,
-      prep_time !== undefined ? Number(prep_time) : null,
-      parsedStock,
-      id
+    await db.run(
+      `UPDATE menu_items 
+       SET category_id = COALESCE(?, category_id),
+           name = COALESCE(?, name),
+           description = COALESCE(?, description),
+           price = COALESCE(?, price),
+           image = COALESCE(?, image),
+           is_available = ?,
+           prep_time = COALESCE(?, prep_time),
+           stock = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [
+        category_id ?? null,
+        name ?? null,
+        description ?? null,
+        price !== undefined && price !== null ? Number(price) : null,
+        image ?? null,
+        finalAvailable,
+        prep_time !== undefined && prep_time !== null ? Number(prep_time) : null,
+        parsedStock,
+        id,
+      ]
     );
 
-    const updated = db.prepare(`
-      SELECT m.*, c.name as category_name 
-      FROM menu_items m 
-      JOIN categories c ON m.category_id = c.id 
-      WHERE m.id = ?
-    `).get(id);
+    const updated = await db.get(
+      `SELECT m.*, c.name as category_name 
+       FROM menu_items m 
+       JOIN categories c ON m.category_id = c.id 
+       WHERE m.id = ?`,
+      [id]
+    );
 
     try {
       getIO().emit('menu:updated', updated);
@@ -178,16 +182,16 @@ router.put('/items/:id', authenticateAdmin, (req, res) => {
 });
 
 // PATCH /api/menu/items/:id/toggle (Admin quick stock toggle)
-router.patch('/items/:id/toggle', authenticateAdmin, (req, res) => {
+router.patch('/items/:id/toggle', authenticateAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const item = db.prepare('SELECT * FROM menu_items WHERE id = ?').get(id);
+    const item = await db.get('SELECT * FROM menu_items WHERE id = ?', [id]);
     if (!item) {
       return res.status(404).json({ success: false, message: 'Menu tidak ditemukan' });
     }
 
     const newStatus = item.is_available === 1 ? 0 : 1;
-    db.prepare('UPDATE menu_items SET is_available = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newStatus, id);
+    await db.run('UPDATE menu_items SET is_available = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [newStatus, id]);
 
     // Notify all active clients in real-time
     try {
@@ -205,15 +209,15 @@ router.patch('/items/:id/toggle', authenticateAdmin, (req, res) => {
 });
 
 // DELETE /api/menu/items/:id (Admin)
-router.delete('/items/:id', authenticateAdmin, (req, res) => {
+router.delete('/items/:id', authenticateAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const item = db.prepare('SELECT * FROM menu_items WHERE id = ?').get(id);
+    const item = await db.get('SELECT * FROM menu_items WHERE id = ?', [id]);
     if (!item) {
       return res.status(404).json({ success: false, message: 'Menu tidak ditemukan' });
     }
 
-    db.prepare('DELETE FROM menu_items WHERE id = ?').run(id);
+    await db.run('DELETE FROM menu_items WHERE id = ?', [id]);
 
     try {
       getIO().emit('menu:deleted', { id });
