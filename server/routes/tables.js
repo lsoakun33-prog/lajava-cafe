@@ -14,14 +14,29 @@ function normalizeTimestamp(ts) {
 }
 
 function resolveClientBaseUrl(req) {
+  // 1. Explicit production frontend URL (e.g. https://lajava-cafe.vercel.app)
+  if (process.env.CLIENT_URL && !process.env.CLIENT_URL.includes('localhost')) {
+    return process.env.CLIENT_URL.replace(/\/+$/, '');
+  }
+
+  // 2. The frontend page that called this API (Vercel frontend -> Render backend).
+  //    Using the backend's own host here would make QR codes open the API server ("Cannot GET /").
+  const originHeader = req.get('origin');
+  if (originHeader && /^https?:\/\//i.test(originHeader)) {
+    return originHeader.replace(/\/+$/, '');
+  }
+  const referer = req.get('referer');
+  if (referer) {
+    try {
+      return new URL(referer).origin;
+    } catch (_) {}
+  }
+
+  // 3. Fallback: same-origin deployment (frontend served by this backend) or local dev
   const host = req.get('host');
   const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
   const currentOrigin = `${proto}://${host}`;
-  return process.env.CLIENT_URL && !process.env.CLIENT_URL.includes('localhost')
-    ? process.env.CLIENT_URL.replace(/\/+$/, '')
-    : host && !host.includes('localhost')
-    ? currentOrigin
-    : (process.env.CLIENT_URL || currentOrigin).replace(/\/+$/, '');
+  return (host && !host.includes('localhost') ? currentOrigin : process.env.CLIENT_URL || currentOrigin).replace(/\/+$/, '');
 }
 
 // Helper to generate QR Data URL with anti-spoofing token
